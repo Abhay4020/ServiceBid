@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import axios from 'axios'
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000'
@@ -17,12 +17,51 @@ export function AuthProvider({ children }) {
 
   const [token, setToken] = useState(() => localStorage.getItem('sb_token') || null)
 
-  const saveAuth = (tokenVal, userVal) => {
+  const saveAuth = useCallback((tokenVal, userVal) => {
+    if (typeof tokenVal !== 'string' || !tokenVal || !userVal || typeof userVal !== 'object') {
+      return
+    }
     localStorage.setItem('sb_token', tokenVal)
     localStorage.setItem('sb_user', JSON.stringify(userVal))
     setToken(tokenVal)
     setUser(userVal)
-  }
+  }, [])
+
+  const logout = useCallback(() => {
+    localStorage.removeItem('sb_token')
+    localStorage.removeItem('sb_user')
+    setToken(null)
+    setUser(null)
+  }, [])
+
+  // Sync and verify cached user state with the backend on load/token change
+  useEffect(() => {
+    if (!token) return
+    let cancelled = false
+
+    axios
+      .get(`${API_BASE_URL}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      .then(({ data }) => {
+        if (cancelled) return
+        if (data?.success && data?.user) {
+          localStorage.setItem('sb_user', JSON.stringify(data.user))
+          setUser(data.user)
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return
+        const status = err.response?.status
+        if (status === 401 || status === 403 || status === 404) {
+          logout()
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [token, logout])
 
   const login = async (email, password) => {
     try {
@@ -44,13 +83,6 @@ export function AuthProvider({ children }) {
     } catch (err) {
       return { success: false, message: err.response?.data?.message || 'Registration failed.' }
     }
-  }
-
-  const logout = () => {
-    localStorage.removeItem('sb_token')
-    localStorage.removeItem('sb_user')
-    setToken(null)
-    setUser(null)
   }
 
   const isAdmin = user?.role === 'admin'

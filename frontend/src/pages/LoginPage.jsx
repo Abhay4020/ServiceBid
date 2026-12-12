@@ -1,7 +1,17 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, Link, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import './LoginPage.css'
+
+const OAUTH_ERROR_MESSAGES = {
+  account_disabled: 'Your account has been deactivated. Contact an administrator.',
+  admin_link_blocked: 'Admin accounts must sign in with email and password.',
+  google_unverified: 'Your Google account email is not verified.',
+  google_state: 'Sign-in session expired or invalid. Please try again.',
+  google_unconfigured: 'Google sign-in is not configured on this server.',
+  google_failed: 'Google sign-in failed. Please try again.',
+  google: 'Google sign-in failed. Please try again.',
+}
 
 function LoginPage() {
   const { login } = useAuth()
@@ -10,6 +20,11 @@ function LoginPage() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
+  const location = useLocation()
+
+  const oauthErrorCode = new URLSearchParams(location.search).get('error')
+  const displayedError =
+    error || (oauthErrorCode ? OAUTH_ERROR_MESSAGES[oauthErrorCode] || 'Sign-in failed. Please try again.' : '')
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -43,12 +58,12 @@ function LoginPage() {
             <p className="login-subtitle">Sign in to post requirements & place quotes</p>
           </div>
 
-          {error && (
+          {displayedError && (
             <div className="login-error">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
               </svg>
-              {error}
+              {displayedError}
             </div>
           )}
 
@@ -113,23 +128,25 @@ function LoginPage() {
             <p>Don't have an account? <Link to="/register">Register here</Link></p>
           </div>
 
-          <div className="login-hints">
-            <h2 className="login-hints-title">Demo Credentials</h2>
+          {import.meta.env.DEV && (
+            <div className="login-hints">
+              <h2 className="login-hints-title">Demo Credentials</h2>
 
-            <div className="login-hint-cards">
-              <div
-                className="login-hint-card"
-                onClick={() => {
-                  setEmail('demo@servicebid.com');
-                  setPassword('demo123');
-                }}
-              >
-                <span className="hint-role">Demo User</span>
-                <span className="hint-email">demo@servicebid.com</span>
-                <span className="hint-desc">Click to fill demo credentials</span>
+              <div className="login-hint-cards">
+                <div
+                  className="login-hint-card"
+                  onClick={() => {
+                    setEmail('demo@servicebid.com');
+                    setPassword('demo123');
+                  }}
+                >
+                  <span className="hint-role">Demo User</span>
+                  <span className="hint-email">demo@servicebid.com</span>
+                  <span className="hint-desc">Click to fill demo credentials</span>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

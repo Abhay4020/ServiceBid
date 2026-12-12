@@ -199,7 +199,7 @@ function AdminPage() {
               <div className="form-row-2">
                 <div className="form-group">
                   <label>Password {modal === 'edit' && <span className="hint">(leave blank to keep)</span>}</label>
-                  <input type="password" value={form.password} onChange={(e) => setForm(f => ({ ...f, password: e.target.value }))} placeholder={modal === 'edit' ? '••••••••' : 'Min 6 characters'} required={modal === 'create'} minLength={modal === 'create' ? 6 : 0} />
+                  <input type="password" value={form.password} onChange={(e) => setForm(f => ({ ...f, password: e.target.value }))} placeholder={modal === 'edit' ? '••••••••' : 'Min 8 characters'} required={modal === 'create'} minLength={modal === 'create' || form.password ? 8 : 0} />
                 </div>
                 <div className="form-group">
                   <label>Role</label>

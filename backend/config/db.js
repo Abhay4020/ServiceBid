@@ -3,9 +3,16 @@ require("dotenv").config();
 
 const isProduction = process.env.NODE_ENV === "production";
 
+const sslConfig = isProduction
+  ? {
+      rejectUnauthorized: true,
+      ...(process.env.DB_SSL_CA && { ca: process.env.DB_SSL_CA }),
+    }
+  : undefined;
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ...(isProduction && { ssl: { rejectUnauthorized: false } }),
+  ...(sslConfig && { ssl: sslConfig }),
 });
 
 const testConnection = async () => {

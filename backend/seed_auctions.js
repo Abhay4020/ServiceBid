@@ -7,6 +7,15 @@ const pool = new Pool({
 });
 
 async function seed() {
+  if (process.env.NODE_ENV === "production") {
+    console.error("❌ Refusing to run destructive demo seed in production.");
+    process.exit(1);
+  }
+  if (!process.argv.includes("--confirm")) {
+    console.error("❌ This script deletes all rfq_audit, bids, and rfq rows. Re-run with --confirm to proceed.");
+    process.exit(1);
+  }
+
   console.log("🌱 Seeding ServiceBid database...\n");
 
   try {

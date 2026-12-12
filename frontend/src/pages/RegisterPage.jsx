@@ -17,7 +17,7 @@ function RegisterPage() {
     e.preventDefault()
     setError('')
     if (password !== confirmPassword) { setError('Passwords do not match.'); return }
-    if (password.length < 6)          { setError('Password must be at least 6 characters.'); return }
+    if (password.length < 8)          { setError('Password must be at least 8 characters.'); return }
     setLoading(true)
     const result = await register(name, email, password)
     if (result.success) {
@@ -81,7 +81,7 @@ function RegisterPage() {
                 <svg className="register-input-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/>
                 </svg>
-                <input type="password" id="reg-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Min 6 characters" required />
+                <input type="password" id="reg-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Min 8 characters" minLength={8} required />
               </div>
             </div>
 

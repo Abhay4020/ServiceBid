@@ -1,43 +1,52 @@
 import { useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
+import axios from 'axios'
 import { useAuth } from '../context/AuthContext'
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000'
 
 /**
  * GoogleAuthCallback
  *
- * This page handles the redirect after Google OAuth completes.
- * The backend redirects here with:
- *   /auth/callback?token=<JWT>&user=<JSON-encoded-user>
- *
- * We parse the query params, persist auth state, and redirect to home.
+ * Exchanges the single-use OAuth authorization code (?code=...) for a JWT
+ * via POST /api/auth/google/exchange so JWTs are never placed in URLs.
  */
 function GoogleAuthCallback() {
-  const navigate  = useNavigate()
+  const navigate = useNavigate()
   const { saveAuth } = useAuth()
-  const handled   = useRef(false)
+  const handled = useRef(false)
 
   useEffect(() => {
     if (handled.current) return
     handled.current = true
 
     const params = new URLSearchParams(window.location.search)
-    const token  = params.get('token')
-    const userRaw = params.get('user')
+    const code = params.get('code')
 
-    if (token && userRaw) {
-      try {
-        const user = JSON.parse(decodeURIComponent(userRaw))
-        // saveAuth updates BOTH localStorage AND React state (setUser/setToken)
-        // so ProtectedRoute sees the user immediately on navigation
-        saveAuth(token, user)
-        navigate('/', { replace: true })
-      } catch {
-        navigate('/login?error=google_parse', { replace: true })
-      }
-    } else {
-      navigate('/login?error=google_failed', { replace: true })
+    // Scrub query parameters from browser history immediately
+    if (window.location.search) {
+      window.history.replaceState({}, document.title, window.location.pathname)
     }
-  }, [navigate])
+
+    if (!code) {
+      navigate('/login?error=google_failed', { replace: true })
+      return
+    }
+
+    axios
+      .post(`${API_BASE_URL}/api/auth/google/exchange`, { code })
+      .then(({ data }) => {
+        if (data?.success && data?.token && data?.user) {
+          saveAuth(data.token, data.user)
+          navigate('/', { replace: true })
+        } else {
+          navigate('/login?error=google_failed', { replace: true })
+        }
+      })
+      .catch(() => {
+        navigate('/login?error=google_failed', { replace: true })
+      })
+  }, [navigate, saveAuth])
 
   return (
     <div style={{

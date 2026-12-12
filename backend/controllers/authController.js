@@ -1,62 +1,99 @@
 const { pool } = require("../config/db");
 const bcrypt = require("bcryptjs");
-const jwt    = require("jsonwebtoken");
+const { signToken } = require("../config/jwt");
+const {
+  parsePositiveInt,
+  isNonEmptyString,
+  isValidEmail,
+  validatePassword,
+  sanitizeAvatarUrl,
+} = require("../utils/validators");
 
-const JWT_SECRET    = process.env.JWT_SECRET    || "servicebid_jwt_secret_key";
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "8h";
-
-// ─── Seed default admin on startup ───────────────────────────────────────────
+// ─── Optional env-driven initial admin bootstrap (no hardcoded defaults) ───────
 const seedAdmin = async () => {
   try {
     const { rows } = await pool.query("SELECT COUNT(*) FROM users WHERE role = 'admin'");
-    if (parseInt(rows[0].count, 10) === 0) {
-      const hashed = await bcrypt.hash("admin123", 10);
-      await pool.query(
-        `INSERT INTO users (name, email, password, role)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (email) DO NOTHING`,
-        ["Admin", "admin@servicebid.com", hashed, "admin"]
+    if (parseInt(rows[0].count, 10) > 0) return;
+
+    const adminEmail = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+    const adminPassword = process.env.SEED_ADMIN_PASSWORD;
+    const adminName = process.env.SEED_ADMIN_NAME?.trim() || "Platform Admin";
+
+    if (!adminEmail || !adminPassword) {
+      console.warn(
+        "⚠️  No admin user exists. Set SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD (min 8 chars) to bootstrap an admin."
       );
-      console.log("✅ Default admin seeded → admin@servicebid.com / admin123");
+      return;
     }
+
+    if (!isValidEmail(adminEmail)) {
+      console.warn("⚠️  SEED_ADMIN_EMAIL is invalid; skipping admin bootstrap.");
+      return;
+    }
+    const pwErr = validatePassword(adminPassword);
+    if (pwErr) {
+      console.warn(`⚠️  SEED_ADMIN_PASSWORD rejected (${pwErr}); skipping admin bootstrap.`);
+      return;
+    }
+
+    const hashed = await bcrypt.hash(adminPassword, 10);
+    await pool.query(
+      `INSERT INTO users (name, email, password, role, auth_provider)
+       VALUES ($1, $2, $3, 'admin', 'local')
+       ON CONFLICT (email) DO NOTHING`,
+      [adminName.slice(0, 100), adminEmail, hashed]
+    );
+    console.log(`✅ Initial admin bootstrapped for ${adminEmail}`);
   } catch (err) {
-    console.error("Admin seed error:", err.message);
+    console.error("Admin bootstrap check error:", err.message);
   }
 };
 seedAdmin();
 
-// ─── Helper: generate JWT ────────────────────────────────────────────────────
-const generateToken = (user) => {
-  const payload = { id: user.id, email: user.email, role: user.role, name: user.name };
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
-};
-
 // ─── POST /api/auth/register ─────────────────────────────────────────────────
 const register = async (req, res) => {
   const { name, email, password } = req.body;
-  if (!name || !email || !password)
-    return res.status(400).json({ success: false, message: "Name, email, and password are required." });
-  if (password.length < 6)
-    return res.status(400).json({ success: false, message: "Password must be at least 6 characters." });
+  if (!isNonEmptyString(name, 100) || !isValidEmail(email) || typeof password !== "string") {
+    return res.status(400).json({
+      success: false,
+      message: "Valid name (1-100 chars), valid email, and password are required.",
+    });
+  }
+
+  const pwError = validatePassword(password);
+  if (pwError) {
+    return res.status(400).json({ success: false, message: pwError });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const cleanName = name.trim();
 
   try {
-    const existing = await pool.query("SELECT id FROM users WHERE email = $1", [email.toLowerCase().trim()]);
-    if (existing.rows.length > 0)
+    const existing = await pool.query("SELECT id FROM users WHERE LOWER(email) = $1", [normalizedEmail]);
+    if (existing.rows.length > 0) {
       return res.status(409).json({ success: false, message: "Email already in use." });
+    }
 
     const hashed = await bcrypt.hash(password, 10);
     const { rows } = await pool.query(
       `INSERT INTO users (name, email, password, role, auth_provider)
        VALUES ($1, $2, $3, 'user', 'local')
        RETURNING id, name, email, role, created_at`,
-      [name.trim(), email.toLowerCase().trim(), hashed]
+      [cleanName, normalizedEmail, hashed]
     );
 
-    const user  = rows[0];
-    const token = generateToken(user);
-    res.status(201).json({ success: true, token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
+    const user = rows[0];
+    const token = signToken(user);
+    res.status(201).json({
+      success: true,
+      token,
+      user: { id: user.id, name: user.name, email: user.email, role: user.role },
+    });
   } catch (err) {
-    console.error("Register error:", err);
+    if (err.code === "23505") {
+      return res.status(409).json({ success: false, message: "Email already in use." });
+    }
+    console.error("Register error:", err.message);
     res.status(500).json({ success: false, message: "Registration failed." });
   }
 };
@@ -64,29 +101,46 @@ const register = async (req, res) => {
 // ─── POST /api/auth/login ────────────────────────────────────────────────────
 const login = async (req, res) => {
   const { email, password } = req.body;
-  if (!email || !password)
+  if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
     return res.status(400).json({ success: false, message: "Email and password required." });
+  }
 
   try {
     const { rows } = await pool.query(
-      "SELECT * FROM users WHERE email = $1 AND is_active = TRUE",
-      [email.toLowerCase().trim()]
+      "SELECT * FROM users WHERE LOWER(email) = $1 AND is_active = TRUE",
+      [email.trim().toLowerCase()]
     );
     const user = rows[0];
-    if (!user)
+    if (!user) {
       return res.status(401).json({ success: false, message: "Invalid email or password." });
+    }
 
-    if (!user.password)
-      return res.status(400).json({ success: false, message: "This account uses Google sign-in. Please sign in with Google." });
+    if (!user.password) {
+      return res.status(400).json({
+        success: false,
+        message: "This account uses Google sign-in. Please sign in with Google.",
+      });
+    }
 
     const match = await bcrypt.compare(password, user.password);
-    if (!match)
+    if (!match) {
       return res.status(401).json({ success: false, message: "Invalid email or password." });
+    }
 
-    const token = generateToken(user);
-    res.json({ success: true, token, user: { id: user.id, name: user.name, email: user.email, role: user.role, avatar_url: user.avatar_url } });
+    const token = signToken(user);
+    res.json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        avatar_url: user.avatar_url,
+      },
+    });
   } catch (err) {
-    console.error("Login error:", err);
+    console.error("Login error:", err.message);
     res.status(500).json({ success: false, message: "Server error during login." });
   }
 };
@@ -107,32 +161,57 @@ const getMe = async (req, res) => {
 
 // ─── Google OAuth callback ────────────────────────────────────────────────────
 // Called after passport.authenticate("google") succeeds.
-// Upserts the user and issues a JWT, then redirects to the frontend with the token.
+// Verifies Google email verification, active status, and safely upserts user.
 const googleCallback = async (googleProfile) => {
-  // googleProfile = { id, displayName, emails, photos }
-  const googleId  = googleProfile.id;
-  const email     = googleProfile.emails?.[0]?.value || null;
-  const name      = googleProfile.displayName || "Google User";
-  const avatarUrl = googleProfile.photos?.[0]?.value || null;
+  const googleId = googleProfile.id;
+  const emailEntry = googleProfile.emails?.[0];
+  const rawEmail = emailEntry?.value || googleProfile._json?.email || null;
+  const emailVerified =
+    googleProfile._json?.email_verified === true || emailEntry?.verified === true;
+  const name = isNonEmptyString(googleProfile.displayName, 100)
+    ? googleProfile.displayName.trim()
+    : "Google User";
+  const avatarUrl = sanitizeAvatarUrl(googleProfile.photos?.[0]?.value);
 
-  if (!email) throw new Error("Google account has no public email.");
+  if (!rawEmail || !emailVerified) {
+    const err = new Error("Google account email is missing or unverified.");
+    err.code = "google_unverified";
+    throw err;
+  }
 
-  // Upsert: find by google_id OR email, then update google fields
+  const email = rawEmail.trim().toLowerCase();
+
   let { rows } = await pool.query("SELECT * FROM users WHERE google_id = $1", [googleId]);
 
   if (rows.length === 0) {
-    // Try matching existing email-based account to link it
-    ({ rows } = await pool.query("SELECT * FROM users WHERE email = $1", [email]));
+    ({ rows } = await pool.query("SELECT * FROM users WHERE LOWER(email) = $1", [email]));
     if (rows.length > 0) {
-      // Link Google account to existing local account
+      const existingUser = rows[0];
+
+      if (!existingUser.is_active) {
+        const err = new Error("This account has been deactivated.");
+        err.code = "account_disabled";
+        throw err;
+      }
+
+      // Prevent silent OAuth takeover of privileged admin accounts
+      if (existingUser.role === "admin") {
+        const err = new Error("Admin accounts cannot be auto-linked via Google sign-in.");
+        err.code = "admin_link_blocked";
+        throw err;
+      }
+
       await pool.query(
-        "UPDATE users SET google_id = $1, avatar_url = $2, auth_provider = 'google', updated_at = NOW() WHERE id = $3",
-        [googleId, avatarUrl, rows[0].id]
+        `UPDATE users
+         SET google_id = $1,
+             avatar_url = COALESCE($2, avatar_url),
+             updated_at = NOW()
+         WHERE id = $3`,
+        [googleId, avatarUrl, existingUser.id]
       );
       rows[0].google_id = googleId;
-      rows[0].avatar_url = avatarUrl;
+      if (avatarUrl) rows[0].avatar_url = avatarUrl;
     } else {
-      // New user via Google
       ({ rows } = await pool.query(
         `INSERT INTO users (name, email, google_id, avatar_url, role, auth_provider)
          VALUES ($1, $2, $3, $4, 'user', 'google')
@@ -140,14 +219,33 @@ const googleCallback = async (googleProfile) => {
         [name, email, googleId, avatarUrl]
       ));
     }
-  } else if (avatarUrl && rows[0].avatar_url !== avatarUrl) {
-    await pool.query("UPDATE users SET avatar_url = $1, updated_at = NOW() WHERE id = $2", [avatarUrl, rows[0].id]);
-    rows[0].avatar_url = avatarUrl;
+  } else {
+    if (!rows[0].is_active) {
+      const err = new Error("This account has been deactivated.");
+      err.code = "account_disabled";
+      throw err;
+    }
+    if (avatarUrl && rows[0].avatar_url !== avatarUrl) {
+      await pool.query("UPDATE users SET avatar_url = $1, updated_at = NOW() WHERE id = $2", [
+        avatarUrl,
+        rows[0].id,
+      ]);
+      rows[0].avatar_url = avatarUrl;
+    }
   }
 
-  const user  = rows[0];
-  const token = generateToken(user);
-  return { token, user: { id: user.id, name: user.name, email: user.email, role: user.role, avatar_url: user.avatar_url } };
+  const user = rows[0];
+  const token = signToken(user);
+  return {
+    token,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      avatar_url: user.avatar_url,
+    },
+  };
 };
 
 // ─── GET /api/users (admin only) ─────────────────────────────────────────────
@@ -165,33 +263,50 @@ const getAllUsers = async (req, res) => {
 // ─── POST /api/users (admin creates user) ────────────────────────────────────
 const createUser = async (req, res) => {
   const { name, email, password, role } = req.body;
-  if (!name || !email || !password || !role)
-    return res.status(400).json({ success: false, message: "All fields are required." });
-  if (!["admin", "user"].includes(role))
+  if (!isNonEmptyString(name, 100) || !isValidEmail(email) || typeof password !== "string" || !role) {
+    return res.status(400).json({ success: false, message: "Valid name, email, password, and role are required." });
+  }
+  if (!["admin", "user"].includes(role)) {
     return res.status(400).json({ success: false, message: "Role must be 'admin' or 'user'." });
+  }
+
+  const pwError = validatePassword(password);
+  if (pwError) {
+    return res.status(400).json({ success: false, message: pwError });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
 
   try {
-    const existing = await pool.query("SELECT id FROM users WHERE email = $1", [email.toLowerCase().trim()]);
-    if (existing.rows.length > 0)
+    const existing = await pool.query("SELECT id FROM users WHERE LOWER(email) = $1", [normalizedEmail]);
+    if (existing.rows.length > 0) {
       return res.status(409).json({ success: false, message: "Email already in use." });
+    }
 
     const hashed = await bcrypt.hash(password, 10);
     const { rows } = await pool.query(
       `INSERT INTO users (name, email, password, role, auth_provider)
        VALUES ($1, $2, $3, $4, 'local')
        RETURNING id, name, email, role, is_active, created_at`,
-      [name.trim(), email.toLowerCase().trim(), hashed, role]
+      [name.trim(), normalizedEmail, hashed, role]
     );
     res.status(201).json({ success: true, user: rows[0] });
   } catch (err) {
-    console.error("Create user error:", err);
+    if (err.code === "23505") {
+      return res.status(409).json({ success: false, message: "Email already in use." });
+    }
+    console.error("Create user error:", err.message);
     res.status(500).json({ success: false, message: "Failed to create user." });
   }
 };
 
 // ─── PUT /api/users/:id (admin only) ─────────────────────────────────────────
 const updateUser = async (req, res) => {
-  const { id } = req.params;
+  const userId = parsePositiveInt(req.params.id);
+  if (!userId) {
+    return res.status(400).json({ success: false, message: "Invalid user ID." });
+  }
+
   const { name, email, password, role, is_active } = req.body;
 
   try {
@@ -199,21 +314,50 @@ const updateUser = async (req, res) => {
     const values = [];
     let idx = 1;
 
-    if (name      !== undefined) { fields.push(`name = $${idx++}`);      values.push(name.trim()); }
-    if (email     !== undefined) { fields.push(`email = $${idx++}`);     values.push(email.toLowerCase().trim()); }
-    if (role      !== undefined) { fields.push(`role = $${idx++}`);      values.push(role); }
-    if (is_active !== undefined) { fields.push(`is_active = $${idx++}`); values.push(is_active); }
-    if (password) {
+    if (name !== undefined) {
+      if (!isNonEmptyString(name, 100)) {
+        return res.status(400).json({ success: false, message: "Name must be 1-100 characters." });
+      }
+      fields.push(`name = $${idx++}`);
+      values.push(name.trim());
+    }
+    if (email !== undefined) {
+      if (!isValidEmail(email)) {
+        return res.status(400).json({ success: false, message: "Invalid email address." });
+      }
+      fields.push(`email = $${idx++}`);
+      values.push(email.trim().toLowerCase());
+    }
+    if (role !== undefined) {
+      if (!["admin", "user"].includes(role)) {
+        return res.status(400).json({ success: false, message: "Role must be 'admin' or 'user'." });
+      }
+      fields.push(`role = $${idx++}`);
+      values.push(role);
+    }
+    if (is_active !== undefined) {
+      if (typeof is_active !== "boolean") {
+        return res.status(400).json({ success: false, message: "is_active must be a boolean." });
+      }
+      fields.push(`is_active = $${idx++}`);
+      values.push(is_active);
+    }
+    if (password !== undefined && password !== "") {
+      const pwError = validatePassword(password);
+      if (pwError) {
+        return res.status(400).json({ success: false, message: pwError });
+      }
       const hashed = await bcrypt.hash(password, 10);
       fields.push(`password = $${idx++}`);
       values.push(hashed);
     }
 
-    if (fields.length === 0)
+    if (fields.length === 0) {
       return res.status(400).json({ success: false, message: "Nothing to update." });
+    }
 
     fields.push(`updated_at = NOW()`);
-    values.push(id);
+    values.push(userId);
 
     const { rows } = await pool.query(
       `UPDATE users SET ${fields.join(", ")} WHERE id = $${idx}
@@ -223,19 +367,26 @@ const updateUser = async (req, res) => {
     if (!rows[0]) return res.status(404).json({ success: false, message: "User not found." });
     res.json({ success: true, user: rows[0] });
   } catch (err) {
-    console.error("Update user error:", err);
+    if (err.code === "23505") {
+      return res.status(409).json({ success: false, message: "Email already in use." });
+    }
+    console.error("Update user error:", err.message);
     res.status(500).json({ success: false, message: "Failed to update user." });
   }
 };
 
 // ─── DELETE /api/users/:id (admin only) ──────────────────────────────────────
 const deleteUser = async (req, res) => {
-  const { id } = req.params;
-  if (parseInt(id, 10) === req.user.id)
+  const userId = parsePositiveInt(req.params.id);
+  if (!userId) {
+    return res.status(400).json({ success: false, message: "Invalid user ID." });
+  }
+  if (userId === req.user.id) {
     return res.status(400).json({ success: false, message: "You cannot delete your own account." });
+  }
 
   try {
-    const { rowCount } = await pool.query("DELETE FROM users WHERE id = $1", [id]);
+    const { rowCount } = await pool.query("DELETE FROM users WHERE id = $1", [userId]);
     if (rowCount === 0) return res.status(404).json({ success: false, message: "User not found." });
     res.json({ success: true, message: "User deleted." });
   } catch (err) {

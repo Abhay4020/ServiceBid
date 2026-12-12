@@ -1,76 +1,131 @@
 const { pool } = require("../config/db");
+const {
+  NUMERIC_12_2_MAX,
+  parsePositiveInt,
+  parseFiniteNumber,
+} = require("../utils/validators");
 
-// ─── POST /api/bid — Place a quote ───────────────────────────────────────────
+// ─── POST /api/bid — Place a quote (transactional with row lock) ──────────────
 const placeBid = async (req, res) => {
+  const {
+    rfq_id, bid_amount, validity,
+    carrier_name, freight_charges, origin_charges,
+    destination_charges, transit_time,
+  } = req.body;
+  const user_id = req.user.id;
+
+  const parsedRfqId = parsePositiveInt(rfq_id);
+  if (!parsedRfqId) {
+    return res.status(400).json({ success: false, message: "Valid rfq_id is required." });
+  }
+
+  const parsedBidAmount = parseFiniteNumber(bid_amount, { min: 0.01, max: NUMERIC_12_2_MAX });
+  if (parsedBidAmount === null) {
+    return res.status(400).json({
+      success: false,
+      message: "bid_amount must be a finite positive number.",
+    });
+  }
+
+  // Validate optional numeric charge fields if provided
+  const optionalCharges = [
+    ["freight_charges", freight_charges],
+    ["origin_charges", origin_charges],
+    ["destination_charges", destination_charges],
+  ];
+  const parsedCharges = {};
+  for (const [field, rawVal] of optionalCharges) {
+    if (rawVal === undefined || rawVal === null || rawVal === "") {
+      parsedCharges[field] = null;
+    } else {
+      const parsed = parseFiniteNumber(rawVal, { min: 0, max: NUMERIC_12_2_MAX });
+      if (parsed === null) {
+        return res.status(400).json({
+          success: false,
+          message: `${field} must be a non-negative finite number.`,
+        });
+      }
+      parsedCharges[field] = parsed;
+    }
+  }
+
+  // Validate optional string lengths
+  if (validity !== undefined && validity !== null && (typeof validity !== "string" || validity.length > 100)) {
+    return res.status(400).json({ success: false, message: "validity must be a string up to 100 characters." });
+  }
+  if (carrier_name !== undefined && carrier_name !== null && (typeof carrier_name !== "string" || carrier_name.length > 255)) {
+    return res.status(400).json({ success: false, message: "carrier_name must be a string up to 255 characters." });
+  }
+  if (transit_time !== undefined && transit_time !== null && (typeof transit_time !== "string" || transit_time.length > 100)) {
+    return res.status(400).json({ success: false, message: "transit_time must be a string up to 100 characters." });
+  }
+
+  let client;
   try {
-    const {
-      rfq_id, bid_amount, validity,
-      carrier_name, freight_charges, origin_charges,
-      destination_charges, transit_time,
-    } = req.body;
-    const user_id = req.user.id;
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-    // Validate input
-    if (!rfq_id || bid_amount === null || bid_amount === undefined) {
-      return res.status(400).json({ success: false, message: "rfq_id and bid_amount are required." });
-    }
-    const parsedBidAmount = parseFloat(bid_amount);
-    if (isNaN(parsedBidAmount) || parsedBidAmount <= 0) {
-      return res.status(400).json({ success: false, message: "bid_amount must be a positive number." });
-    }
-
-    // Fetch the requirement
-    const fetchResult = await pool.query("SELECT * FROM rfq WHERE id = $1", [rfq_id]);
+    // Lock the target RFQ row to prevent concurrent close-time / extension race conditions
+    const fetchResult = await client.query("SELECT * FROM rfq WHERE id = $1 FOR UPDATE", [parsedRfqId]);
     if (fetchResult.rows.length === 0) {
+      await client.query("ROLLBACK");
       return res.status(404).json({ success: false, message: "Requirement not found." });
     }
     const rfq = fetchResult.rows[0];
 
     // Block self-quoting
     if (rfq.created_by === user_id) {
+      await client.query("ROLLBACK");
       return res.status(403).json({ success: false, message: "You cannot quote on your own requirement." });
     }
 
-    // Get current DB time
-    const nowResult = await pool.query("SELECT NOW() as current_time");
+    // Get authoritative DB time inside transaction
+    const nowResult = await client.query("SELECT NOW() as current_time");
     const now = new Date(nowResult.rows[0].current_time);
 
     const bidStartTime    = new Date(rfq.bid_start_time);
     const bidCloseTime    = new Date(rfq.bid_close_time);
     const forcedCloseTime = new Date(rfq.forced_close_time);
 
-    // Validate timing
     if (now >= forcedCloseTime) {
+      await client.query("ROLLBACK");
       return res.status(400).json({ success: false, message: "This requirement is force-closed. No more quotes allowed." });
     }
     if (now < bidStartTime) {
+      await client.query("ROLLBACK");
       return res.status(400).json({ success: false, message: "Quoting has not started yet." });
     }
     if (now >= bidCloseTime) {
+      await client.query("ROLLBACK");
       return res.status(400).json({ success: false, message: "Quoting has closed." });
     }
 
-    // Fetch existing quotes for ranking
-    const existingBidsResult = await pool.query(
+    // Fetch existing quotes for ranking before inserting
+    const existingBidsResult = await client.query(
       "SELECT id, bid_amount FROM bids WHERE rfq_id = $1 ORDER BY bid_amount ASC, created_at ASC",
-      [rfq_id]
+      [parsedRfqId]
     );
-    const existingBids    = existingBidsResult.rows;
+    const existingBids     = existingBidsResult.rows;
     const currentLowestBid = existingBids.length > 0 ? parseFloat(existingBids[0].bid_amount) : null;
-    const isNewL1 = currentLowestBid === null || parsedBidAmount < currentLowestBid;
+    const isNewL1          = currentLowestBid === null || parsedBidAmount < currentLowestBid;
+    const didDisplaceRank  =
+      existingBids.length === 0 || existingBids.some((b) => parsedBidAmount < parseFloat(b.bid_amount));
 
-    // Insert quote (with new v3 freight fields)
-    const insertResult = await pool.query(
+    // Insert quote
+    const insertResult = await client.query(
       `INSERT INTO bids (rfq_id, user_id, bid_amount, validity, carrier_name,
         freight_charges, origin_charges, destination_charges, transit_time, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
       [
-        rfq_id, user_id, parsedBidAmount, validity || null,
-        carrier_name || null,
-        freight_charges ? parseFloat(freight_charges) : null,
-        origin_charges  ? parseFloat(origin_charges)  : null,
-        destination_charges ? parseFloat(destination_charges) : null,
-        transit_time || null,
+        parsedRfqId,
+        user_id,
+        parsedBidAmount,
+        validity ? validity.trim() : null,
+        carrier_name ? carrier_name.trim() : null,
+        parsedCharges.freight_charges,
+        parsedCharges.origin_charges,
+        parsedCharges.destination_charges,
+        transit_time ? transit_time.trim() : null,
         now,
       ]
     );
@@ -78,21 +133,20 @@ const placeBid = async (req, res) => {
 
     // Audit trail
     const bidderName = req.user.name || "Unknown";
-    await pool.query(
+    await client.query(
       `INSERT INTO rfq_audit (rfq_id, action, old_bid_close_time, new_bid_close_time, changed_by, changed_at)
        VALUES ($1, $2, NULL, NULL, $3, NOW())`,
-      [rfq_id, `Quote placed: ₹${parsedBidAmount} by ${bidderName}${isNewL1 ? " (New L1)" : ""}`, bidderName]
+      [parsedRfqId, `Quote placed: ₹${parsedBidAmount} by ${bidderName}${isNewL1 ? " (New L1)" : ""}`, bidderName]
     );
 
     // ── Extension logic ──────────────────────────────────────────────────────
-    const triggerWindow      = rfq.trigger_window      || 5;
-    const extensionDuration  = rfq.extension_duration  || 5;
-    const triggerType        = rfq.trigger_type        || "ANY_BID";
-    const triggerWindowMs    = triggerWindow * 60000;
-    const triggerStartTime   = new Date(bidCloseTime.getTime() - triggerWindowMs);
+    const triggerWindow       = rfq.trigger_window      || 5;
+    const extensionDuration   = rfq.extension_duration  || 5;
+    const triggerType         = rfq.trigger_type        || "ANY_BID";
+    const triggerWindowMs     = triggerWindow * 60000;
+    const triggerStartTime    = new Date(bidCloseTime.getTime() - triggerWindowMs);
     const withinTriggerWindow = now >= triggerStartTime;
 
-    // Determine if we should actually extend based on trigger_type
     let shouldExtend = false;
     if (withinTriggerWindow) {
       if (triggerType === "ANY_BID") {
@@ -100,8 +154,7 @@ const placeBid = async (req, res) => {
       } else if (triggerType === "L1_CHANGE") {
         shouldExtend = isNewL1;
       } else if (triggerType === "ANY_RANK_CHANGE") {
-        // A rank change always occurs when a new bid is placed
-        shouldExtend = true;
+        shouldExtend = didDisplaceRank;
       }
     }
 
@@ -111,23 +164,27 @@ const placeBid = async (req, res) => {
       if (newBidCloseTime > forcedCloseTime) {
         newBidCloseTime = new Date(forcedCloseTime.getTime());
       }
-      const updateResult = await pool.query(
+      const updateResult = await client.query(
         "UPDATE rfq SET bid_close_time = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
-        [newBidCloseTime, rfq_id]
+        [newBidCloseTime, parsedRfqId]
       );
       updatedRFQ = updateResult.rows[0];
 
-      await pool.query(
+      await client.query(
         `INSERT INTO rfq_audit (rfq_id, action, old_bid_close_time, new_bid_close_time, changed_by, changed_at)
          VALUES ($1, $2, $3, $4, $5, NOW())`,
-        [rfq_id,
-         `Deadline extended by ${extensionDuration} min (trigger: ${triggerType}, quote in last ${triggerWindow} min)`,
-         bidCloseTime, newBidCloseTime, "system"]
+        [
+          parsedRfqId,
+          `Deadline extended by ${extensionDuration} min (trigger: ${triggerType}, quote in last ${triggerWindow} min)`,
+          bidCloseTime,
+          newBidCloseTime,
+          "system",
+        ]
       );
     }
 
     // Updated rankings
-    const rankingsResult = await pool.query(
+    const rankingsResult = await client.query(
       `SELECT b.id, b.bid_amount, b.validity, b.created_at, b.user_id,
               b.carrier_name, b.freight_charges, b.origin_charges,
               b.destination_charges, b.transit_time,
@@ -136,8 +193,10 @@ const placeBid = async (req, res) => {
        LEFT JOIN users u ON b.user_id = u.id
        WHERE b.rfq_id = $1
        ORDER BY b.bid_amount ASC, b.created_at ASC`,
-      [rfq_id]
+      [parsedRfqId]
     );
+
+    await client.query("COMMIT");
 
     const rankings = rankingsResult.rows.map((bid, index) => ({
       rank:                `L${index + 1}`,
@@ -147,8 +206,8 @@ const placeBid = async (req, res) => {
       bidder_name:         bid.bidder_name,
       validity:            bid.validity,
       carrier_name:        bid.carrier_name,
-      freight_charges:     bid.freight_charges ? parseFloat(bid.freight_charges) : null,
-      origin_charges:      bid.origin_charges  ? parseFloat(bid.origin_charges)  : null,
+      freight_charges:     bid.freight_charges     ? parseFloat(bid.freight_charges)     : null,
+      origin_charges:      bid.origin_charges      ? parseFloat(bid.origin_charges)      : null,
       destination_charges: bid.destination_charges ? parseFloat(bid.destination_charges) : null,
       transit_time:        bid.transit_time,
       placed_at:           bid.created_at,
@@ -179,14 +238,14 @@ const placeBid = async (req, res) => {
       },
     };
 
-    // ── Real-time broadcast via Socket.IO ────────────────────────────────────
+    // ── Real-time broadcast via Socket.IO (only after COMMIT succeeds) ───────
     if (req.io) {
-      req.io.to(`rfq_${rfq_id}`).emit("bid_update", {
-        rfq_id:        parseInt(rfq_id),
+      req.io.to(`rfq_${parsedRfqId}`).emit("bid_update", {
+        rfq_id:         parsedRfqId,
         rankings,
-        lowest_bid:    rankings.length > 0 ? rankings[0].bid_amount : null,
+        lowest_bid:     rankings.length > 0 ? rankings[0].bid_amount : null,
         bid_close_time: updatedRFQ.bid_close_time,
-        extension:     responsePayload.data.extension,
+        extension:      responsePayload.data.extension,
         new_bid: {
           id:          newBid.id,
           bid_amount:  parsedBidAmount,
@@ -199,8 +258,13 @@ const placeBid = async (req, res) => {
 
     return res.status(200).json(responsePayload);
   } catch (error) {
+    if (client) {
+      try { await client.query("ROLLBACK"); } catch { /* ignore rollback error */ }
+    }
     console.error("Error placing quote:", error.message);
-    res.status(500).json({ success: false, message: "Failed to place quote.", error: error.message });
+    return res.status(500).json({ success: false, message: "Failed to place quote." });
+  } finally {
+    if (client) client.release();
   }
 };
 
@@ -253,7 +317,7 @@ const getMyBids = async (req, res) => {
     res.json({ success: true, data: bids });
   } catch (error) {
     console.error("Error fetching my quotes:", error.message);
-    res.status(500).json({ success: false, message: "Failed to fetch your quotes.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to fetch your quotes." });
   }
 };
 

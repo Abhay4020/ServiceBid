@@ -28,11 +28,13 @@ CREATE TABLE IF NOT EXISTS rfq (
   bid_start_time     TIMESTAMPTZ   NOT NULL,
   bid_close_time     TIMESTAMPTZ   NOT NULL,
   forced_close_time  TIMESTAMPTZ   NOT NULL,
-  trigger_window     INTEGER       DEFAULT 5,
-  extension_duration INTEGER       DEFAULT 5,
+  trigger_window     INTEGER       DEFAULT 5 CHECK (trigger_window >= 1),
+  extension_duration INTEGER       DEFAULT 5 CHECK (extension_duration >= 1),
   trigger_type       VARCHAR(20)   DEFAULT 'ANY_BID',
   created_at         TIMESTAMPTZ   DEFAULT NOW(),
-  updated_at         TIMESTAMPTZ   DEFAULT NOW()
+  updated_at         TIMESTAMPTZ   DEFAULT NOW(),
+  CHECK (bid_close_time > bid_start_time),
+  CHECK (forced_close_time >= bid_close_time)
 );
 
 -- 3. Bids (Quotes)
@@ -40,7 +42,7 @@ CREATE TABLE IF NOT EXISTS bids (
   id          SERIAL PRIMARY KEY,
   rfq_id      INTEGER       REFERENCES rfq(id) ON DELETE CASCADE,
   user_id     INTEGER       REFERENCES users(id) ON DELETE SET NULL,
-  bid_amount  NUMERIC(12,2) NOT NULL,
+  bid_amount  NUMERIC(12,2) NOT NULL CHECK (bid_amount > 0),
   validity    VARCHAR(100),
   created_at  TIMESTAMPTZ   DEFAULT NOW()
 );

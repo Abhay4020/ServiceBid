@@ -1,4 +1,10 @@
 const { pool } = require("../config/db");
+const {
+  parsePositiveInt,
+  isNonEmptyString,
+  parseFiniteNumber,
+  escapeLikePattern,
+} = require("../utils/validators");
 
 // ─── Helper: compute status from timestamps ──────────────────────────────────
 const computeStatus = (dbNow, row) => {
@@ -42,8 +48,58 @@ const createRFQ = async (req, res) => {
 
     const created_by = req.user.id;
 
-    if (!name) {
-      return res.status(400).json({ success: false, message: "Requirement name is required." });
+    if (!isNonEmptyString(name, 255)) {
+      return res.status(400).json({
+        success: false,
+        message: "Requirement name is required (1-255 characters).",
+      });
+    }
+
+    if (description !== undefined && description !== null && (typeof description !== "string" || description.length > 10000)) {
+      return res.status(400).json({
+        success: false,
+        message: "Description must be a string up to 10,000 characters.",
+      });
+    }
+
+    let parsedCategoryId = null;
+    if (category_id !== undefined && category_id !== null && category_id !== "") {
+      parsedCategoryId = parsePositiveInt(category_id);
+      if (!parsedCategoryId) {
+        return res.status(400).json({ success: false, message: "Invalid category_id." });
+      }
+    }
+
+    let parsedServiceDate = null;
+    if (service_date !== undefined && service_date !== null && service_date !== "") {
+      parsedServiceDate = new Date(service_date);
+      if (isNaN(parsedServiceDate.getTime())) {
+        return res.status(400).json({ success: false, message: "Invalid service_date." });
+      }
+    }
+
+    let parsedTriggerWindow = 5;
+    if (trigger_window !== undefined && trigger_window !== null && trigger_window !== "") {
+      const val = parsePositiveInt(trigger_window);
+      if (!val || val > 1440) {
+        return res.status(400).json({
+          success: false,
+          message: "trigger_window must be an integer between 1 and 1440 minutes.",
+        });
+      }
+      parsedTriggerWindow = val;
+    }
+
+    let parsedExtensionDuration = 5;
+    if (extension_duration !== undefined && extension_duration !== null && extension_duration !== "") {
+      const val = parsePositiveInt(extension_duration);
+      if (!val || val > 1440) {
+        return res.status(400).json({
+          success: false,
+          message: "extension_duration must be an integer between 1 and 1440 minutes.",
+        });
+      }
+      parsedExtensionDuration = val;
     }
 
     const nowResult = await pool.query("SELECT NOW() as now");
@@ -56,6 +112,9 @@ const createRFQ = async (req, res) => {
       startTime  = new Date(bid_start_time);
       closeTime  = new Date(bid_close_time);
       forcedTime = new Date(forced_close_time);
+      if (isNaN(startTime.getTime()) || isNaN(closeTime.getTime()) || isNaN(forcedTime.getTime())) {
+        return res.status(400).json({ success: false, message: "Invalid timestamp format." });
+      }
     } else {
       if (close_minutes_from_now === undefined || forced_close_minutes_from_now === undefined) {
         return res.status(400).json({
@@ -63,9 +122,13 @@ const createRFQ = async (req, res) => {
           message: "Either provide bid_start_time/bid_close_time/forced_close_time OR close_minutes_from_now/forced_close_minutes_from_now.",
         });
       }
-      const startMin  = Number(start_minutes_from_now) || 0;
-      const closeMin  = Number(close_minutes_from_now);
-      const forcedMin = Number(forced_close_minutes_from_now);
+      const startMin  = start_minutes_from_now !== undefined ? parseFiniteNumber(start_minutes_from_now, { min: -60, max: 525600 }) : 0;
+      const closeMin  = parseFiniteNumber(close_minutes_from_now, { min: 0.1, max: 525600 });
+      const forcedMin = parseFiniteNumber(forced_close_minutes_from_now, { min: 0.1, max: 525600 });
+
+      if (startMin === null || closeMin === null || forcedMin === null) {
+        return res.status(400).json({ success: false, message: "Invalid minute offsets." });
+      }
 
       if (closeMin <= startMin) {
         return res.status(400).json({ success: false, message: "Close time must be after start time." });
@@ -98,23 +161,26 @@ const createRFQ = async (req, res) => {
        RETURNING *`,
       [
         name.trim(),
-        description || null,
+        description ? description.trim() : null,
         created_by,
-        category_id || null,
+        parsedCategoryId,
         startTime,
         closeTime,
         forcedTime,
-        service_date || null,
-        trigger_window     ? Number(trigger_window)     : 5,
-        extension_duration ? Number(extension_duration) : 5,
+        parsedServiceDate,
+        parsedTriggerWindow,
+        parsedExtensionDuration,
         resolvedTriggerType,
       ]
     );
 
     res.status(201).json({ success: true, message: "Requirement created successfully.", data: rows[0] });
   } catch (error) {
+    if (error.code === "23503") {
+      return res.status(400).json({ success: false, message: "Invalid category_id reference." });
+    }
     console.error("Error creating requirement:", error.message);
-    res.status(500).json({ success: false, message: "Failed to create requirement.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to create requirement." });
   }
 };
 
@@ -124,21 +190,26 @@ const getRFQs = async (req, res) => {
     const { search, category_id } = req.query;
 
     // ── Pagination ────────────────────────────────────────────────────────────
-    const page  = Math.max(1, parseInt(req.query.page)  || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const page  = Math.max(1, parseInt(req.query.page, 10)  || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
 
     const params  = [];
     const filters = [];
     let idx = 1;
 
-    if (search) {
-      params.push(`%${search}%`);
-      filters.push(`(r.name ILIKE $${idx} OR r.description ILIKE $${idx})`);
+    if (typeof search === "string" && search.trim().length > 0) {
+      const escapedSearch = escapeLikePattern(search.trim().slice(0, 200));
+      params.push(`%${escapedSearch}%`);
+      filters.push(`(r.name ILIKE $${idx} ESCAPE '\\' OR r.description ILIKE $${idx} ESCAPE '\\')`);
       idx++;
     }
-    if (category_id) {
-      params.push(Number(category_id));
+    if (category_id !== undefined && category_id !== "") {
+      const parsedCatId = parsePositiveInt(category_id);
+      if (!parsedCatId) {
+        return res.status(400).json({ success: false, message: "Invalid category_id filter." });
+      }
+      params.push(parsedCatId);
       filters.push(`r.category_id = $${idx++}`);
     }
 
@@ -149,7 +220,7 @@ const getRFQs = async (req, res) => {
       `SELECT COUNT(*) as total FROM rfq r ${whereClause}`,
       params
     );
-    const total = parseInt(countResult.rows[0].total);
+    const total = parseInt(countResult.rows[0].total, 10);
 
     // Add LIMIT / OFFSET params
     const queryParams = [...params, limit, offset];
@@ -180,7 +251,7 @@ const getRFQs = async (req, res) => {
     const rfqs = result.rows.map((row) => ({
       ...row,
       current_lowest_bid: row.current_lowest_bid ? parseFloat(row.current_lowest_bid) : null,
-      total_bids:         parseInt(row.total_bids),
+      total_bids:         parseInt(row.total_bids, 10),
       status:             computeStatus(dbNow, row),
     }));
 
@@ -198,7 +269,7 @@ const getRFQs = async (req, res) => {
     });
   } catch (error) {
     console.error("Error fetching requirements:", error.message);
-    res.status(500).json({ success: false, message: "Failed to fetch requirements.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to fetch requirements." });
   }
 };
 
@@ -225,21 +296,24 @@ const getMyRFQs = async (req, res) => {
     const rfqs  = result.rows.map((row) => ({
       ...row,
       current_lowest_bid: row.current_lowest_bid ? parseFloat(row.current_lowest_bid) : null,
-      total_bids:         parseInt(row.total_bids),
+      total_bids:         parseInt(row.total_bids, 10),
       status:             computeStatus(dbNow, row),
     }));
 
     res.json({ success: true, data: rfqs });
   } catch (error) {
     console.error("Error fetching my requirements:", error.message);
-    res.status(500).json({ success: false, message: "Failed to fetch your requirements.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to fetch your requirements." });
   }
 };
 
 // ─── GET /api/rfq/:id — Single requirement with quotes & audit ────────────────
 const getRFQById = async (req, res) => {
   try {
-    const { id } = req.params;
+    const rfqId = parsePositiveInt(req.params.id);
+    if (!rfqId) {
+      return res.status(400).json({ success: false, message: "Invalid requirement ID." });
+    }
 
     const rfqResult = await pool.query(
       `SELECT r.*, NOW() as db_now,
@@ -249,7 +323,7 @@ const getRFQById = async (req, res) => {
        LEFT JOIN users u      ON r.created_by  = u.id
        LEFT JOIN categories c ON r.category_id = c.id
        WHERE r.id = $1`,
-      [id]
+      [rfqId]
     );
 
     if (rfqResult.rows.length === 0) {
@@ -270,7 +344,7 @@ const getRFQById = async (req, res) => {
        LEFT JOIN users u ON b.user_id = u.id
        WHERE b.rfq_id = $1
        ORDER BY b.bid_amount ASC, b.created_at ASC`,
-      [id]
+      [rfqId]
     );
 
     const rankings = bidsResult.rows.map((bid, index) => ({
@@ -290,7 +364,7 @@ const getRFQById = async (req, res) => {
 
     const auditResult = await pool.query(
       "SELECT * FROM rfq_audit WHERE rfq_id = $1 ORDER BY changed_at DESC",
-      [id]
+      [rfqId]
     );
 
     res.json({
@@ -309,59 +383,77 @@ const getRFQById = async (req, res) => {
     });
   } catch (error) {
     console.error("Error fetching requirement:", error.message);
-    res.status(500).json({ success: false, message: "Failed to fetch requirement.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to fetch requirement." });
   }
 };
 
 // ─── DELETE /api/rfq/:id (admin only) ────────────────────────────────────────
 const deleteRFQ = async (req, res) => {
   try {
-    const { id } = req.params;
-    const result = await pool.query("DELETE FROM rfq WHERE id = $1", [id]);
+    const rfqId = parsePositiveInt(req.params.id);
+    if (!rfqId) {
+      return res.status(400).json({ success: false, message: "Invalid requirement ID." });
+    }
+    const result = await pool.query("DELETE FROM rfq WHERE id = $1", [rfqId]);
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: "Requirement not found." });
     }
     res.json({ success: true, message: "Requirement deleted successfully." });
   } catch (error) {
     console.error("Error deleting requirement:", error.message);
-    res.status(500).json({ success: false, message: "Failed to delete requirement.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to delete requirement." });
   }
 };
 
 // ─── PUT /api/rfq/:id/force-close (admin only) ───────────────────────────────
 const forceCloseRFQ = async (req, res) => {
+  let client;
   try {
-    const { id } = req.params;
+    const rfqId = parsePositiveInt(req.params.id);
+    if (!rfqId) {
+      return res.status(400).json({ success: false, message: "Invalid requirement ID." });
+    }
 
-    const rfqResult = await pool.query("SELECT bid_close_time FROM rfq WHERE id = $1", [id]);
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    const rfqResult = await client.query("SELECT bid_close_time FROM rfq WHERE id = $1 FOR UPDATE", [rfqId]);
     if (rfqResult.rows.length === 0) {
+      await client.query("ROLLBACK");
       return res.status(404).json({ success: false, message: "Requirement not found." });
     }
 
     const oldCloseTime = rfqResult.rows[0].bid_close_time;
-    const nowResult    = await pool.query("SELECT NOW() as now");
+    const nowResult    = await client.query("SELECT NOW() as now");
     const dbNow        = nowResult.rows[0].now;
 
-    await pool.query(
+    await client.query(
       "UPDATE rfq SET bid_close_time = $1, forced_close_time = $1, updated_at = NOW() WHERE id = $2",
-      [dbNow, id]
+      [dbNow, rfqId]
     );
 
-    await pool.query(
+    await client.query(
       `INSERT INTO rfq_audit (rfq_id, action, old_bid_close_time, new_bid_close_time, changed_by, changed_at)
        VALUES ($1, $2, $3, $4, $5, NOW())`,
-      [id, "Force closed by admin", oldCloseTime, dbNow, req.user.name || "admin"]
+      [rfqId, "Force closed by admin", oldCloseTime, dbNow, req.user.name || "admin"]
     );
+
+    await client.query("COMMIT");
 
     // Notify real-time viewers
     if (req.io) {
-      req.io.to(`rfq_${id}`).emit("rfq_force_closed", { rfq_id: parseInt(id), closed_at: dbNow });
+      req.io.to(`rfq_${rfqId}`).emit("rfq_force_closed", { rfq_id: rfqId, closed_at: dbNow });
     }
 
     res.json({ success: true, message: "Requirement force-closed successfully." });
   } catch (error) {
+    if (client) {
+      try { await client.query("ROLLBACK"); } catch { /* ignore */ }
+    }
     console.error("Error force-closing requirement:", error.message);
-    res.status(500).json({ success: false, message: "Failed to force-close requirement.", error: error.message });
+    res.status(500).json({ success: false, message: "Failed to force-close requirement." });
+  } finally {
+    if (client) client.release();
   }
 };
 

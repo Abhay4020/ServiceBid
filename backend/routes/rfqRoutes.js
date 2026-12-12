@@ -5,26 +5,34 @@ const {
   deleteRFQ, forceCloseRFQ, getCategories,
 } = require("../controllers/rfqController");
 const { authenticate, requireAdmin } = require("../middleware/authMiddleware");
+const { createRateLimiter } = require("../middleware/rateLimiter");
+
+const rfqWriteLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: "Too many requirements created. Please slow down.",
+  keyGenerator: (req) => (req.user?.id ? `user:${req.user.id}` : req.ip),
+});
 
 // Categories (authenticated)
-router.get("/categories",            authenticate,              getCategories);
+router.get("/categories",            authenticate,                  getCategories);
 
 // Any authenticated user can create a requirement
-router.post("/rfq",                  authenticate,              createRFQ);
+router.post("/rfq",                  authenticate, rfqWriteLimiter, createRFQ);
 
 // Get all requirements (any authenticated user) — supports ?page=&limit=&search=&category_id=
-router.get("/rfqs",                  authenticate,              getRFQs);
+router.get("/rfqs",                  authenticate,                  getRFQs);
 
 // Get my requirements (created by me)
-router.get("/rfqs/mine",             authenticate,              getMyRFQs);
+router.get("/rfqs/mine",             authenticate,                  getMyRFQs);
 
 // Get single requirement detail
-router.get("/rfq/:id",               authenticate,              getRFQById);
+router.get("/rfq/:id",               authenticate,                  getRFQById);
 
 // Admin: delete a requirement
-router.delete("/rfq/:id",            authenticate, requireAdmin, deleteRFQ);
+router.delete("/rfq/:id",            authenticate, requireAdmin,    deleteRFQ);
 
 // Admin: force-close a requirement
-router.put("/rfq/:id/force-close",   authenticate, requireAdmin, forceCloseRFQ);
+router.put("/rfq/:id/force-close",   authenticate, requireAdmin,    forceCloseRFQ);
 
 module.exports = router;
